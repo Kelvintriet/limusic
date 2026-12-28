@@ -1,0 +1,46 @@
+name: Build macOS DMG
+
+on:
+  workflow_dispatch: # Lets you click "Run workflow" manually on any branch
+  pull_request:
+    branches: [master, dev]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest # Apple Silicon (M1/M2/M3) runner
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install macOS system dependencies (mpv & bundling tools)
+        run: |
+          brew update
+          brew install mpv pkg-config create-dmg
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build native macOS app & package DMG
+        run: |
+          # Check if repo provides a macOS packaging script first; otherwise build release binary & wrap in .dmg
+          if [ -f "scripts/package-macos.sh" ]; then
+            chmod +x scripts/package-macos.sh
+            ./scripts/package-macos.sh
+          else
+            cargo build --release --manifest-path native/Cargo.toml || cargo build --release
+            mkdir -p dist/Limusic.app/Contents/MacOS
+            BIN=$(find target/release -maxdepth 1 -type f -perm +111 -name "limusic*" | head -n 1)
+            cp "$BIN" dist/Limusic.app/Contents/MacOS/limusic
+            hdiutil create -volname "Limusic" -srcfolder dist/Limusic.app -ov -format UDZO Limusic-test.dmg
+          fi
+
+      - name: Upload .dmg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: limusic-macos-dmg
+          path: "**/*.dmg"
+          if-no-files-found: error
