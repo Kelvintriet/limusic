@@ -18,13 +18,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     div, point, prelude::*, px, uniform_list, Anchor, AnyElement, App, Context, Div, DragMoveEvent,
-    ElementId, Entity, FontWeight, Global, Hsla, MouseButton, Pixels, ScrollStrategy,
+    ElementId, Entity, FontWeight, Global, Hsla, MouseButton, Pixels, ScrollHandle, ScrollStrategy,
     UniformListScrollHandle, Window,
 };
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::scroll::Scrollbar;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
-use innertube::SongItem;
+use innertube::{QueueChip, SongItem};
 use limusic_core::state::AppState;
 
 use super::hover::Look;
@@ -470,6 +470,7 @@ pub struct QueueList {
     /// leaves and comes back, and every return opens on the playing row (`onMount`).
     panels: Entity<Panels>,
     scroll: UniformListScrollHandle,
+    chip_scroll: ScrollHandle,
     /// The playing row, as last drawn, so a track change can keep it where the eye is.
     current: usize,
     /// The rows the list last saw, and the song they play: another list of songs opens on its
@@ -665,6 +666,7 @@ impl QueueList {
             ends,
             panels,
             scroll: UniformListScrollHandle::new(),
+            chip_scroll: ScrollHandle::new(),
             current,
             list,
             playing,
@@ -1083,6 +1085,26 @@ impl QueueList {
                         })
                     })
                 })
+        })
+    }
+
+    /// YouTube's dynamic queue filters; absent from ordinary album and playlist queues.
+    fn filter_chips(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let chips = self.queue.read(cx).chips.clone();
+        (!chips.is_empty()).then(|| {
+            div()
+                .id("queue-filter-chips")
+                .flex()
+                .gap_2()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.chip_scroll)
+                .children(chips.into_iter().enumerate().map(|(i, chip)| {
+                    queue_filter_chip(i, chip, cx)
+                }))
         })
     }
 
@@ -1516,6 +1538,7 @@ impl Render for QueueList {
             .flex()
             .flex_col()
             .child(self.header(window, cx))
+            .children(self.filter_chips(cx))
             .child(
                 div()
                     .id("queue-rows")
@@ -1537,6 +1560,24 @@ impl Render for QueueList {
             )
             .into_any_element()
     }
+}
+
+fn queue_filter_chip(
+    index: usize,
+    chip: QueueChip,
+    cx: &mut Context<QueueList>,
+) -> gpui_component::button::Button {
+    let params = chip.params;
+    super::widgets::chip(
+        ("queue-filter", index),
+        chip.label,
+        chip.is_selected,
+        cx,
+    )
+    .on_click(move |_, _, cx| {
+        let params = params.clone();
+        nav::try_run(cx, move |st| async move { st.filter_queue(params).await });
+    })
 }
 
 #[cfg(test)]

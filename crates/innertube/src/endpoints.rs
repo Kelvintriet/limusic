@@ -315,6 +315,17 @@ impl InnerTube {
         video_id: Option<&str>,
         playlist_id: Option<&str>,
     ) -> Result<NextResult, Error> {
+        self.next_with_params(metadata_client, video_id, playlist_id, None).await
+    }
+
+    /// Up-next queue / radio for a video, optionally filtered by a queue chip's params token.
+    pub async fn next_with_params(
+        &self,
+        metadata_client: &YouTubeClient,
+        video_id: Option<&str>,
+        playlist_id: Option<&str>,
+        params: Option<&str>,
+    ) -> Result<NextResult, Error> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct NextBody {
@@ -323,12 +334,15 @@ impl InnerTube {
             video_id: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             playlist_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            params: Option<String>,
             is_audio_only: bool,
         }
         let body = NextBody {
             context: self.context_for(metadata_client),
             video_id: video_id.map(str::to_owned),
             playlist_id: playlist_id.map(str::to_owned),
+            params: params.map(str::to_owned),
             is_audio_only: true,
         };
         let value = self.post("next", metadata_client, &body, true).await?;
@@ -2146,6 +2160,21 @@ mod tests {
 
     fn web() -> YouTubeClient {
         Clients::bundled().get(METADATA_CLIENT).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn next_queue_filter_sends_video_playlist_and_params() {
+        let server = MockServer::start(|_| (200, "{}".into()));
+        let it = it_against(&server, false);
+        it.next_with_params(&web(), Some("video-id"), Some("RDAMVMvideo-id"), Some("filter-token"))
+            .await
+            .unwrap();
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(body["videoId"], "video-id");
+        assert_eq!(body["playlistId"], "RDAMVMvideo-id");
+        assert_eq!(body["params"], "filter-token");
     }
 
     fn as_account(req: &Seen) -> bool {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
-use innertube::SongItem;
+use innertube::{QueueChip, SongItem};
 use limusic_core::lyrics::Lyrics;
 use limusic_core::state::{is_local_playlist as is_local, ON_REPEAT_ID};
 use serde_json::Value;
@@ -161,6 +161,7 @@ fn now_playing(v: &Value) -> Option<SongItem> {
 #[derive(Default)]
 pub struct Queue {
     pub items: Vec<SongItem>,
+    pub chips: Vec<QueueChip>,
     pub current: usize,
     pub shuffle: bool,
     /// Shuffle is dynamic: it keeps adding songs like the playing ones.
@@ -208,6 +209,9 @@ impl Queue {
 
     fn header(&mut self, v: &Value) {
         self.current = v["currentIndex"].as_u64().map_or(self.current, |i| i as usize);
+        if let Some(chips) = v.get("chips") {
+            self.chips = serde_json::from_value(chips.clone()).unwrap_or_default();
+        }
         self.shuffle = v["shuffle"].as_bool().unwrap_or(self.shuffle);
         self.dynamic = v["dynamic"].as_bool().unwrap_or(self.dynamic);
         if let Some(r) = v["repeat"].as_str() {
@@ -856,9 +860,12 @@ mod tests {
         let mut q = Queue::default();
         assert!(q.apply(
             "queue-changed",
-            &json!({ "items": [row("a"), row("b")], "currentIndex": 0, "shuffle": false, "repeat": "all" })
+            &json!({ "items": [row("a"), row("b")], "chips": [
+                { "label": "All", "isSelected": true, "params": "all-token" }
+            ], "currentIndex": 0, "shuffle": false, "repeat": "all" })
         ));
         assert_eq!((q.items.len(), q.current, q.repeat.as_str()), (2, 0, "all"));
+        assert_eq!(q.chips[0].label, "All");
         q.apply("queue-index", &json!({ "currentIndex": 1, "current": row("B") }));
         assert_eq!((q.current, q.items[1].video_id.as_str()), (1, "B"));
         q.apply("queue-appended", &json!({ "items": [row("c")], "len": 3, "currentIndex": 1 }));

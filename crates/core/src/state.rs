@@ -9,7 +9,7 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use innertube::{
-    AccountIdentity, AccountInfo, AudioQuality, BlockList, Clients, InnerTube, SongItem,
+    AccountIdentity, AccountInfo, AudioQuality, BlockList, Clients, InnerTube, QueueChip, SongItem,
     MAIN_CLIENT,
 };
 use karaoke::cache::PinSlot;
@@ -473,7 +473,10 @@ fn identity_snapshot(identity: &AccountIdentity, selected: bool) -> serde_json::
 #[derive(Default)]
 struct QueueState {
     items: Vec<SongItem>,
+    chips: Vec<QueueChip>,
     current: usize,
+    /// Invalidates stale responses when two queue-chip requests overlap.
+    chip_request: u64,
     /// Pre-shuffle order snapshot. `Some(..)` ⇔ shuffle is ON; restored on shuffle-off.
     shuffle_orig: Option<Vec<SongItem>>,
     /// Dynamic shuffle: shuffle, plus suggestions off the playlist's radio lined up between its
@@ -579,6 +582,7 @@ struct QueueState {
 /// anyone asks, the snapshot is already the whole of what a restore needs.
 struct PrevContext {
     items: Vec<SongItem>,
+    chips: Vec<QueueChip>,
     current: usize,
     shuffle_orig: Option<Vec<SongItem>>,
     dynamic: bool,
@@ -790,6 +794,7 @@ impl QueueState {
         let (epoch, played) = std::mem::take(&mut self.played);
         self.prev_context = Some(PrevContext {
             items: std::mem::take(&mut self.items),
+            chips: std::mem::take(&mut self.chips),
             current,
             shuffle_orig: self.shuffle_orig.take(),
             dynamic: std::mem::take(&mut self.dynamic),
@@ -829,6 +834,7 @@ impl QueueState {
     fn restore_context(&mut self, prev: PrevContext) -> (String, f64) {
         let video_id = prev.items[prev.current].video_id.clone();
         self.items = prev.items;
+        self.chips = prev.chips;
         self.epoch += 1;
         self.played = (self.epoch, prev.played);
         self.current = prev.current;
@@ -1937,6 +1943,7 @@ impl AppState {
             q.current = 0;
             q.lookahead_loaded = None;
             q.radio_seed = None; // single-song queue → autoplay re-seeds from the last track
+            q.chips.clear();
             q.source_id = None;
             q.radio = false;
             // Hold off the autoplay early trigger `start_current` is about to spawn: this queue is
@@ -2094,6 +2101,7 @@ impl AppState {
             // After `keep_shuffled` and `carried`, both of which read what this takes.
             q.keep_context(position);
             q.items = items;
+            q.chips.clear();
             q.epoch += 1;
             q.current = start;
             q.lookahead_loaded = None;
@@ -2196,7 +2204,7 @@ impl AppState {
             other => return Err(format!("unknown radio kind: {other}")),
         };
 
-        let (mut items, seed) = self.fetch_radio(video_id.as_deref(), &playlist_id).await?;
+        let (mut items, seed, chips) = self.fetch_radio(video_id.as_deref(), &playlist_id).await?;
         // The seed song comes back inside the first page (usually first, but the panel decides):
         // start there so a radio on song X actually opens on X. Only what follows it is reordered,
         // and a radio with no seed song (artist, album, playlist) is reordered whole.
@@ -2213,7 +2221,7 @@ impl AppState {
         // A shared link's `t=`: only a song radio has a seed track to start partway into.
         let start = start.filter(|s| kind == "song" && s.is_finite() && *s > 0.0);
         if playing_seed && !self.player.is_idle() {
-            self.splice_radio(items, seed, title).await;
+            self.splice_radio(items, seed, title, chips).await;
             if let Some(pos) = start {
                 self.user_seek(pos).await?;
             }
@@ -2226,9 +2234,23 @@ impl AppState {
         if let (Some(pos), Some(vid), Some(_)) = (start, video_id.as_ref(), seed_at) {
             *self.pending_seek.lock().unwrap() = Some((vid.clone(), pos));
         }
+        let expected_seed = seed.clone();
         self.play_tracks(items, Some(seed_at.unwrap_or(0)), Some(seed), title, false, None, None)
             .await;
-        self.queue.lock().await.radio = true;
+        let installed = {
+            let mut q = self.queue.lock().await;
+            if q.radio_seed.as_deref() == Some(expected_seed.as_str()) {
+                q.radio = true;
+                q.chips = chips;
+                true
+            } else {
+                false
+            }
+        };
+        if installed {
+            self.emit_queue().await;
+            self.persist_queue().await;
+        }
         Ok(())
     }
 
@@ -2247,13 +2269,13 @@ impl AppState {
         &self,
         video_id: Option<&str>,
         playlist_id: &str,
-    ) -> Result<(Vec<SongItem>, String), String> {
+    ) -> Result<(Vec<SongItem>, String, Vec<QueueChip>), String> {
         const NO_RADIO: &str = "YouTube has no radio for this.";
         let client = self.clients.get(innertube::METADATA_CLIENT).ok_or("no metadata client")?;
         let first =
             self.it.next(client, video_id, Some(playlist_id)).await.map_err(|e| e.to_string())?;
         if first.items.len() > 1 {
-            return Ok((first.items, playlist_id.to_owned()));
+            return Ok((first.items, playlist_id.to_owned(), first.chips));
         }
         let Some(video_id) = video_id else { return Err(NO_RADIO.into()) };
         let bare = self.it.next(client, Some(video_id), None).await.map_err(|e| e.to_string())?;
@@ -2264,11 +2286,11 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_string())?;
             if page.items.len() > 1 {
-                return Ok((page.items, mix));
+                return Ok((page.items, mix, page.chips));
             }
         }
         if bare.items.len() > 1 {
-            return Ok((bare.items, format!("RDAMVM{video_id}")));
+            return Ok((bare.items, format!("RDAMVM{video_id}"), bare.chips));
         }
         Err(NO_RADIO.into())
     }
@@ -2282,13 +2304,16 @@ impl AppState {
         items: Vec<SongItem>,
         seed: String,
         title: Option<String>,
+        chips: Vec<QueueChip>,
     ) {
         {
             let mut q = self.queue.lock().await;
             if !self.sticky_shuffle() {
                 q.shuffle_orig = None; // a radio is a new context, so a non-sticky shuffle ends here
             }
+            q.chip_request = q.chip_request.wrapping_add(1);
             splice_radio_into(&mut q, items, seed, title);
+            q.chips = chips;
             // Whatever mpv had primed as the gapless next belongs to the old queue.
             if q.lookahead_loaded.take().is_some() {
                 let _ = self.player.clear_playlist();
@@ -2298,6 +2323,61 @@ impl AppState {
         self.persist_queue().await;
         self.prime_lookahead(self.generation.load(Ordering::SeqCst)).await;
         self.lt_broadcast_queue().await;
+    }
+
+    /// Apply a YouTube Music queue filter without loading or seeking the playing track.
+    pub async fn filter_queue(
+        self: &std::sync::Arc<Self>,
+        params: String,
+    ) -> Result<Option<String>, String> {
+        if self.lt.is_guest().await {
+            return Ok(None);
+        }
+        let (epoch, request, current, video_id, playlist_id) = {
+            let mut q = self.queue.lock().await;
+            if !q.radio {
+                return Ok(None);
+            }
+            let Some(video_id) = q.items.get(q.current).map(|i| i.video_id.clone()) else {
+                return Ok(None);
+            };
+            let Some(playlist_id) = q.radio_seed.clone() else {
+                return Ok(None);
+            };
+            q.chip_request = q.chip_request.wrapping_add(1);
+            (q.epoch, q.chip_request, q.current, video_id, playlist_id)
+        };
+        let client = self.clients.get(innertube::METADATA_CLIENT).ok_or("no metadata client")?;
+        let next = self
+            .it
+            .next_with_params(client, Some(&video_id), Some(&playlist_id), Some(&params))
+            .await
+            .map_err(|e| e.to_string())?;
+        let changed_lookahead = {
+            let mut q = self.queue.lock().await;
+            if q.epoch != epoch
+                || q.chip_request != request
+                || q.current != current
+                || q.items.get(q.current).map(|i| i.video_id.as_str()) != Some(&video_id)
+            {
+                return Ok(None);
+            }
+            let primed =
+                q.lookahead_loaded.and_then(|i| q.items.get(i)).map(|i| i.video_id.clone());
+            apply_radio_filter(&mut q, next.items, playlist_id, next.chips);
+            let same_primed = primed.as_ref().is_none_or(|old| {
+                q.lookahead_loaded.and_then(|i| q.items.get(i)).is_some_and(|i| &i.video_id == old)
+            });
+            !same_primed && q.forget_lookahead()
+        };
+        if changed_lookahead {
+            let _ = self.player.clear_playlist();
+        }
+        self.emit_queue().await;
+        self.persist_queue().await;
+        self.lt_broadcast_queue().await;
+        self.prime_lookahead(self.generation.load(Ordering::SeqCst)).await;
+        Ok(None)
     }
 
     /// Walk the rest of a playlist in the background and append it to the playing queue, page by
@@ -4943,6 +5023,7 @@ impl AppState {
                 "sourceName": &q.source_name,
                 "sourceId": &q.source_id,
                 "prevTrack": prev_track_title(&q),
+                "chips": &q.chips,
                 // The playing row, so `start_current`'s duration/artists backfill still reaches
                 // the panel without shipping the other 4,999 rows to carry it.
                 "current": q.items.get(q.current),
@@ -4951,6 +5032,7 @@ impl AppState {
         } else {
             serde_json::json!({
                 "items": &q.items,
+                "chips": &q.chips,
                 "currentIndex": q.current,
                 "shuffle": q.shows_shuffle(),
                 "dynamic": q.dynamic,
@@ -5034,6 +5116,7 @@ impl AppState {
         let q = self.queue.lock().await;
         serde_json::json!({
             "items": &q.items,
+            "chips": &q.chips,
             "currentIndex": q.current,
             "shuffle": q.shows_shuffle(),
             "dynamic": q.dynamic,
@@ -5266,7 +5349,7 @@ impl AppState {
         if !self.autoplay_enabled() || self.lt.is_guest().await {
             return 0;
         }
-        let (last_video, seed) = {
+        let (last_video, seed, params, filter_revision) = {
             let q = self.queue.lock().await;
             if q.hydrating == Some(gen) {
                 // This queue's own `play_song` is already fetching its radio (#255). Keyed to the
@@ -5288,20 +5371,26 @@ impl AppState {
                 return 0;
             }
             let seed = q.radio_seed.clone().unwrap_or_else(|| format!("RDAMVM{}", last.video_id));
-            (last.video_id.clone(), seed)
+            let params =
+                q.chips.iter().find(|chip| chip.is_selected).map(|chip| chip.params.clone());
+            (last.video_id.clone(), seed, params, q.chip_request)
         };
         let Some(client) = self.clients.get(innertube::METADATA_CLIENT) else { return 0 };
         // Snapshot → network → re-lock, same discipline as `prime_lookahead`; the generation check
         // between them is what makes it safe, and `absorb_radio` dedupes against the queue as it
         // is after the fetch, so whatever grew it meanwhile can't come back as a duplicate.
-        let fresh = match self.it.next(client, Some(&last_video), Some(&seed)).await {
+        let fresh = match self
+            .it
+            .next_with_params(client, Some(&last_video), Some(&seed), params.as_deref())
+            .await
+        {
             Ok(next) => next.items,
             Err(e) => {
                 tracing::warn!(error = %e, "autoplay radio fetch failed");
                 return 0;
             }
         };
-        let added = self.absorb_radio(fresh, gen, &seed, AUTOPLAY_BATCH).await;
+        let added = self.absorb_radio(fresh, gen, filter_revision, &seed, AUTOPLAY_BATCH).await;
         if added > 0 {
             return added;
         }
@@ -5316,11 +5405,14 @@ impl AppState {
         if crate::blocked::list(&self.db).is_empty() {
             return 0;
         }
+        if params.is_some() {
+            return 0; // do not append an unfiltered fallback behind a filtered queue
+        }
         let song_seed = format!("RDAMVM{last_video}");
-        let Ok((fresh, seed)) = self.fetch_radio(Some(&last_video), &song_seed).await else {
+        let Ok((fresh, seed, _)) = self.fetch_radio(Some(&last_video), &song_seed).await else {
             return 0;
         };
-        self.absorb_radio(fresh, gen, &seed, AUTOPLAY_BATCH).await
+        self.absorb_radio(fresh, gen, filter_revision, &seed, AUTOPLAY_BATCH).await
     }
 
     /// Dynamic shuffle: line up more suggestions when the ones ahead are running low. One `/next`
@@ -5415,6 +5507,7 @@ impl AppState {
         self: &std::sync::Arc<Self>,
         mut fresh: Vec<SongItem>,
         gen: u64,
+        filter_revision: u64,
         seed: &str,
         cap: usize,
     ) -> usize {
@@ -5432,6 +5525,9 @@ impl AppState {
             let mut q = self.queue.lock().await;
             // Again under the lock: a clear may have landed while `freshen_radio` ran.
             if self.generation.load(Ordering::SeqCst) != gen {
+                return 0;
+            }
+            if q.chip_request != filter_revision {
                 return 0;
             }
             // Against the queue as it is *now*, not a snapshot from before the fetch: a playlist
@@ -5505,6 +5601,7 @@ impl AppState {
                     "shuffleOrig": &q.shuffle_orig,
                     "dynamic": q.dynamic,
                     "radioSeed": &q.radio_seed,
+                    "chips": &q.chips,
                     "sourceName": &q.source_name,
                     "sourceId": &q.source_id,
                     "radio": q.radio,
@@ -5543,6 +5640,10 @@ impl AppState {
             saved.get("shuffleOrig").and_then(|v| serde_json::from_value(v.clone()).ok()).flatten();
         let radio_seed: Option<String> =
             saved.get("radioSeed").and_then(|v| v.as_str()).map(str::to_owned);
+        let chips: Vec<QueueChip> = saved
+            .get("chips")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         let source_name: Option<String> =
             saved.get("sourceName").and_then(|v| v.as_str()).map(str::to_owned);
         let source_id: Option<String> =
@@ -5592,6 +5693,7 @@ impl AppState {
             q.shuffle_orig = shuffle_orig;
             q.dynamic = dynamic;
             q.radio_seed = radio_seed;
+            q.chips = chips;
             q.source_name = source_name;
             q.source_id = source_id;
             q.radio = radio;
@@ -5912,6 +6014,7 @@ impl AppState {
             q.shuffle_orig = None; // host rebuilt the queue — local shuffle snapshot is stale
             q.dynamic = false;
             q.radio_seed = None; // guests never autoplay — the host drives
+            q.chips.clear();
             q.source_name = None; // the host's context isn't known — header falls back
             q.source_id = None;
             // Once per play, like `seek_to`: a new track gets its own retry, the reload that is
@@ -7186,6 +7289,7 @@ impl AppState {
             q.current = 0;
             q.lookahead_loaded = None;
             q.radio_seed = None; // autoplay carries on from the last track, as after play_song
+            q.chips.clear();
             q.source_id = None;
             q.source_name = None;
             q.radio = false;
@@ -7415,6 +7519,7 @@ fn remote_queue_json(v: &RemoteView) -> serde_json::Value {
     };
     serde_json::json!({
         "items": items,
+        "chips": Vec::<QueueChip>::new(),
         "currentIndex": current,
         "shuffle": shuffle,
         // Only with the device's own rows: the fallback shows no shuffle.
@@ -7677,6 +7782,7 @@ fn splice_radio_into(
         }
     }
     q.radio_seed = Some(seed);
+    q.chips.clear();
     q.source_name = title;
     q.source_id = None; // a radio is nobody's playlist to edit
     q.radio = true;
@@ -7691,6 +7797,17 @@ fn splice_radio_into(
         // A radio's adds already sit right behind the playing track, pinned either way.
         shuffle_upcoming(&mut q.items, cur, false);
     }
+}
+
+fn apply_radio_filter(
+    q: &mut QueueState,
+    items: Vec<SongItem>,
+    seed: String,
+    chips: Vec<QueueChip>,
+) {
+    let title = q.source_name.clone();
+    splice_radio_into(q, items, seed, title);
+    q.chips = chips;
 }
 
 /// How many already-played rows an endlessly-extending queue keeps behind the play pointer.
@@ -8483,6 +8600,7 @@ fn persist_fingerprint(q: &QueueState) -> u64 {
     q.shuffle_orig.is_some().hash(&mut hasher);
     q.dynamic.hash(&mut hasher);
     q.radio_seed.hash(&mut hasher);
+    q.chips.hash(&mut hasher);
     q.source_name.hash(&mut hasher);
     q.source_id.hash(&mut hasher);
     q.radio.hash(&mut hasher);
@@ -8509,17 +8627,17 @@ fn unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_details, adopt_playlist_twins, adopt_twin, append_page, backfill_metadata,
-        cache_horizon, decide_transport, drop_duplicates, drop_manual_copies, enqueue_at,
-        format_duration, freshen, get_url, guest_insert_index, guest_row, history_threshold,
-        interleave_suggestions, is_mix, karaoke_prepare_request, link_status, loading_current,
-        loudness_gain, merge_radio, next_index, parse_duration_ms, persist_fingerprint,
-        playlist_context, prefer_version, prev_track_title, put_url, queue_fingerprint,
-        radio_seed_for, remote_list, remote_queue_json, retain_upcoming, shuffle_new_queue,
-        shuffle_upcoming, splice_radio_into, suggestion_anchor, swap_version, track_to_song,
-        trim_played, twin_position, unshuffled, upcoming_queued, LoadInFlight, QueueState,
-        RepeatMode, Shuffle, TransportDecision, TransportIntent, VideoUrls, KEEP_PLAYED,
-        LOCAL_PLAYLIST_PREFIX, MAX_BOOST_DB, MAX_STARVE_RELOADS,
+        adopt_details, adopt_playlist_twins, adopt_twin, append_page, apply_radio_filter,
+        backfill_metadata, cache_horizon, decide_transport, drop_duplicates, drop_manual_copies,
+        enqueue_at, format_duration, freshen, get_url, guest_insert_index, guest_row,
+        history_threshold, interleave_suggestions, is_mix, karaoke_prepare_request, link_status,
+        loading_current, loudness_gain, merge_radio, next_index, parse_duration_ms,
+        persist_fingerprint, playlist_context, prefer_version, prev_track_title, put_url,
+        queue_fingerprint, radio_seed_for, remote_list, remote_queue_json, retain_upcoming,
+        shuffle_new_queue, shuffle_upcoming, splice_radio_into, suggestion_anchor, swap_version,
+        track_to_song, trim_played, twin_position, unshuffled, upcoming_queued, LoadInFlight,
+        QueueState, RepeatMode, Shuffle, TransportDecision, TransportIntent, VideoUrls,
+        KEEP_PLAYED, LOCAL_PLAYLIST_PREFIX, MAX_BOOST_DB, MAX_STARVE_RELOADS,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9222,6 +9340,43 @@ mod tests {
         assert_eq!(q.source_name.as_deref(), Some("Now Radio"));
         // Radio tracks are the queue, not autoplay filler — no "Autoplay" divider under them.
         assert!(q.items.iter().all(|i| !i.autoplay));
+    }
+
+    #[test]
+    fn radio_filter_keeps_the_playing_track_and_manual_adds() {
+        let mut q = QueueState {
+            items: vec![
+                song("done", None),
+                song("now", None),
+                song("mine", Some("me")),
+                song("old", None),
+            ],
+            current: 1,
+            radio: true,
+            radio_seed: Some("RDAMVMnow".into()),
+            chips: vec![innertube::QueueChip {
+                label: "All".into(),
+                is_selected: true,
+                params: "all-token".into(),
+            }],
+            ..QueueState::default()
+        };
+        apply_radio_filter(
+            &mut q,
+            vec![song("now", None), song("filtered", None)],
+            "RDAMVMnow".into(),
+            vec![innertube::QueueChip {
+                label: "Discover".into(),
+                is_selected: true,
+                params: "discover-token".into(),
+            }],
+        );
+
+        let ids: Vec<_> = q.items.iter().map(|i| i.video_id.as_str()).collect();
+        assert_eq!(ids, ["done", "now", "mine", "filtered"]);
+        assert_eq!(q.current, 1);
+        assert_eq!(q.chips[0].label, "Discover");
+        assert!(q.chips[0].is_selected);
     }
 
     #[test]
