@@ -275,6 +275,8 @@ pub struct SearchResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct NextResult {
     pub items: Vec<SongItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<QueueChip>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
     /// The lyrics tab's browseId (`MPLYt…`) — feed it to a lyrics `browse` (models::lyrics).
@@ -291,6 +293,15 @@ pub struct NextResult {
     /// draws its thumbs-up from. `None` when signed out or when YouTube omits the overlay.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rating: Option<Rating>,
+}
+
+/// A filter chip above a dynamic music queue. Its opaque params token is sent back to `/next`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueChip {
+    pub label: String,
+    pub is_selected: bool,
+    pub params: String,
 }
 
 /// Logged-in account summary from `account/account_menu`. context/01, context/04A, context/15.
@@ -360,6 +371,10 @@ pub fn parse_next(root: &Value) -> NextResult {
         .find_map(|n| find_first_str(n, "playlistId"));
     NextResult {
         items,
+        chips: find_all(root, "musicQueueRenderer")
+            .into_iter()
+            .find_map(|queue| queue_chips(queue.get("subHeaderChipCloud")?))
+            .unwrap_or_default(),
         continuation,
         lyrics_browse_id: lyrics_browse_id(root),
         automix_playlist_id,
@@ -367,6 +382,42 @@ pub fn parse_next(root: &Value) -> NextResult {
         // read whatever a future panel row starts carrying instead of the requested video's own.
         rating: root.get("playerOverlays").and_then(like_status),
     }
+}
+
+fn queue_chips(node: &Value) -> Option<Vec<QueueChip>> {
+    let chips = node.get("chipCloudRenderer")?.get("chips")?.as_array()?;
+    Some(
+        chips
+            .iter()
+            .filter_map(|chip| {
+                let renderer = chip.get("chipCloudChipRenderer")?;
+                let label = renderer
+                    .get("text")?
+                    .get("runs")?
+                    .as_array()?
+                    .first()?
+                    .get("text")?
+                    .as_str()?
+                    .to_owned();
+                let params = renderer
+                    .get("navigationEndpoint")?
+                    .get("queueUpdateCommand")?
+                    .get("fetchContentsCommand")?
+                    .get("watchEndpoint")?
+                    .get("params")?
+                    .as_str()?
+                    .to_owned();
+                Some(QueueChip {
+                    label,
+                    is_selected: renderer
+                        .get("isSelected")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    params,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Every panel row in order, ignoring the `counterpart` arm of a
@@ -1581,6 +1632,36 @@ mod tests {
         let out = parse_next(&root);
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.automix_playlist_id.as_deref(), Some("RDAMVMseed1"));
+    }
+
+    #[test]
+    fn parses_optional_queue_filter_chips() {
+        let chip = |label: &str, selected: bool, params: &str| {
+            json!({ "chipCloudChipRenderer": {
+                "text": { "runs": [{ "text": label }] },
+                "isSelected": selected,
+                "navigationEndpoint": { "queueUpdateCommand": {
+                    "fetchContentsCommand": { "watchEndpoint": { "params": params } }
+                } }
+            } })
+        };
+        let root = json!({ "contents": { "musicQueueRenderer": {
+            "subHeaderChipCloud": { "chipCloudRenderer": {
+                "chips": [chip("All", true, "all-token"), chip("Discover", false, "discover-token")]
+            } }
+        } } });
+        assert_eq!(
+            parse_next(&root).chips,
+            [
+                QueueChip { label: "All".into(), is_selected: true, params: "all-token".into() },
+                QueueChip {
+                    label: "Discover".into(),
+                    is_selected: false,
+                    params: "discover-token".into()
+                }
+            ]
+        );
+        assert!(parse_next(&json!({})).chips.is_empty());
     }
 
     // Signed in, YouTube pairs a radio track's audio row with its music-video twin under one
